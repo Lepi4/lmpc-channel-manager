@@ -29,7 +29,7 @@ from xml.etree import ElementTree
 from aiohttp import web
 from contextlib import contextmanager
 
-__version__ = "2026.11.07.1"
+__version__ = "2026.11.29.1"
 
 # ─── CONFIG ──────────────────────────────────────────────────────────────────
 
@@ -488,7 +488,7 @@ class EpgCache:
         return self._xml_filtered or b"<tv></tv>"
 
     @staticmethod
-    def _parse_and_filter(raw: bytes, db_path: str) -> tuple[bytes, dict, int]:
+    def _parse_and_filter(raw: bytes, db_path: str) -> tuple[bytes | None, dict, int]:
         """Потоковый парсинг XML: заполняет epg_channels DB, строит prog_cache и filtered XML."""
         import io
         db = open_db(db_path)
@@ -506,6 +506,9 @@ class EpgCache:
 
         try:
             context = ElementTree.iterparse(io.BytesIO(raw), events=("start", "end"))
+            _, root = next(context)
+            if root.tag != "tv":
+                raise ValueError("XMLTV root must be <tv>")
             cur_ch   = None
             cur_prog = None
             in_prog_title = False
@@ -564,6 +567,8 @@ class EpgCache:
 
         except Exception as e:
             log.warning(f"EPG iterparse error: {e}")
+            db.close()
+            return None, {}, 0
 
         # Пустой разбор не стирает уже скачанную программу: обрыв или битый XML иначе
         # оставляли базу пустой до следующего успешного часа.
@@ -571,6 +576,8 @@ class EpgCache:
             log.warning("EPG: разбор без каналов, база программы не затронута")
             db.close()
             return None, {}, 0
+        filtered_parts.append("</tv>")
+        filtered = "".join(filtered_parts).encode("utf-8")
         try:
             db.execute("DELETE FROM epg_channels")
             db.executemany(
@@ -591,10 +598,10 @@ class EpgCache:
             db.commit()
         except Exception as e:
             log.warning(f"EPG db write error: {e}")
-        db.close()
+            return None, {}, 0
+        finally:
+            db.close()
 
-        filtered_parts.append("</tv>")
-        filtered = "".join(filtered_parts).encode("utf-8")
         log.info(f"EPG filtered: {len(filtered)//1024} КБ (из {len(raw)//1024} КБ raw)")
         return filtered, prog_cache, ch_count
 
@@ -605,6 +612,7 @@ class EpgCache:
             tc = aiohttp.ClientTimeout(total=120)
             async with aiohttp.ClientSession(timeout=tc) as sess:
                 async with sess.get(epg_url) as r:
+                    r.raise_for_status()
                     raw = await r.read()
             if raw[:2] == b'\x1f\x8b':
                 raw = gzip.decompress(raw)
@@ -2595,8 +2603,13 @@ class StreamSession:
 
     def _kick_all_clients(self):
         for _, q in list(self._clients):
-            try: q.put_nowait(None)
-            except asyncio.QueueFull: pass
+            self._close_client_queue(q)
+
+    @staticmethod
+    def _close_client_queue(q: asyncio.Queue) -> None:
+        while not q.empty():
+            q.get_nowait()
+        q.put_nowait(None)
 
     def _with_host(self, idx: int, url: str) -> str:
         host = self._host_override.get(idx)
@@ -3813,8 +3826,7 @@ class StreamSession:
     def kill_ip(self, ip: str):
         for cip, q in self._clients:
             if cip == ip:
-                try: q.put_nowait(None)
-                except asyncio.QueueFull: pass
+                self._close_client_queue(q)
 
     async def connect_client(self, request: web.Request) -> web.StreamResponse:
         resp = web.StreamResponse(headers={

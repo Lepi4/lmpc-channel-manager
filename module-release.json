@@ -1,14 +1,14 @@
 {
   "schema": 1,
-  "artifact_ref": "fc8e30626db1a2f8965c14e050f31a05bcb0ccb4",
-  "published_utc": "2026-11-07T12:12:01.230165+00:00",
+  "artifact_ref": "d997378915320d8b44068dbd58ed66d4daa4e297",
+  "published_utc": "2026-11-29T18:05:20.962728+00:00",
   "components": {
     "channel-manager": {
-      "file": "release/2026.11.07.1/channel-manager.tar.gz",
-      "sha256": "ac9836a8697da6c1a9fa974edd339ffecb0a9807baa8212c17eb8f9cb3d33029",
-      "bytes": 71968,
-      "version": "2026.11.07.1"
+      "file": "release/2026.11.29.1/channel-manager.tar.gz",
+      "sha256": "ba67993f68d510686526734fb7a4f5c2c65d1fb7b4e7135ff024c0a482b83435",
+      "bytes": 86680,
+      "version": "2026.11.29.1"
     }
   },
-  "version": "2026.11.07.1"
+  "version": "2026.11.29.1"
 }

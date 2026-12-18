@@ -406,14 +406,28 @@ def _parse_xmltv_dt(s: str) -> float:
     dt = datetime.datetime.strptime(dt_part[:14], "%Y%m%d%H%M%S")
     return calendar.timegm(dt.timetuple()) - tz_offset
 
+EPG_TTL_SECONDS = 43200  # 12 часов (не чаще пары раз в сутки)
+
+
+def _trim_process_memory():
+    """Освобождает память Python и возвращает свободные арены glibc ядру (Linux)."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
 class EpgCache:
     """
-    Скачивает XMLTV с epg_url, парсит потоково (iterparse),
-    кэширует отфильтрованный XML и компактный prog_cache.
-    _xml никогда не хранится в памяти дольше одного обновления.
+    Потоково скачивает XMLTV с epg_url на диск, парсит потоково (iterparse с root.clear()),
+    сохраняет отфильтрованный XML в файл на диске и держит в RAM только компактный prog_cache (±48ч).
     """
     def __init__(self):
-        self._xml_filtered: bytes | None = None
+        self._filtered_path: str | None = None
+        self._filtered_valid: bool = False
         # {epg_id: [(start_ts, stop_ts, title), ...]} — только ±48ч
         self._prog_cache:   dict[str, list[tuple[float, float, str]]] = {}
         self._fetched_at:   float = 0.0
@@ -424,14 +438,27 @@ class EpgCache:
         self._refresh_done = asyncio.Event()
         self._refresh_done.set()
 
+    @staticmethod
+    def _epg_dir(db_path: str | None) -> str:
+        if db_path:
+            return os.path.dirname(os.path.abspath(db_path)) or "."
+        import tempfile
+        return tempfile.gettempdir()
+
     def invalidate_filtered(self):
-        self._xml_filtered = None
+        self._filtered_valid = False
 
     async def _ensure_fresh(self, db_path: str | None, force: bool = False):
         async with self._lock:
             now = asyncio.get_event_loop().time()
             age = now - self._fetched_at
-            if not force and self._xml_filtered is not None and age < 3600:
+            if (
+                not force
+                and self._filtered_valid
+                and self._filtered_path
+                and os.path.isfile(self._filtered_path)
+                and age < EPG_TTL_SECONDS
+            ):
                 return
             # Сбойный источник не опрашиваем с каждым открытием плейлиста: прежний кэш остаётся.
             if not force and self._fail_at and now - self._fail_at < 120:
@@ -446,28 +473,31 @@ class EpgCache:
         if need_wait:
             await wait_ev.wait()
             return
+        raw_path = None
         try:
-            raw = await self._fetch(db_path)
-            if not raw or b"<channel" not in raw:
+            raw_path = await self._fetch_to_file(db_path)
+            if not raw_path:
                 self.last_error = self.last_error or "пустой ответ EPG"
                 self._fail_at = asyncio.get_event_loop().time()
                 log.warning("EPG: пустой ответ, прежний кэш и база сохранены")
                 return
+            out_path = os.path.join(self._epg_dir(db_path), "epg_filtered.xml")
             loop = asyncio.get_event_loop()
-            filtered, prog_cache, ch_count = await loop.run_in_executor(
-                None, self._parse_and_filter, raw, db_path
+            ok, prog_cache, ch_count = await loop.run_in_executor(
+                None, self._parse_and_filter_file, raw_path, db_path, out_path
             )
-            del raw  # освобождаем сразу
-            if ch_count <= 0 or filtered is None:
+            raw_path = None  # уже удалён внутри _parse_and_filter_file
+            if not ok or ch_count <= 0:
                 self.last_error = self.last_error or "в EPG нет каналов"
                 self._fail_at = asyncio.get_event_loop().time()
                 log.warning("EPG: разбор не дал каналов, прежний кэш сохранён")
                 return
             log.info(f"EPG channels: {ch_count} записей, prog_cache: {sum(len(v) for v in prog_cache.values())} программ")
             async with self._lock:
-                self._xml_filtered = filtered
-                self._prog_cache   = prog_cache
-                self._fetched_at   = asyncio.get_event_loop().time()
+                self._filtered_path  = out_path
+                self._filtered_valid = True
+                self._prog_cache     = prog_cache
+                self._fetched_at     = asyncio.get_event_loop().time()
                 self._fail_at = 0.0
                 self.last_error = ""
         except Exception as e:
@@ -475,6 +505,11 @@ class EpgCache:
             self._fail_at = asyncio.get_event_loop().time()
             log.warning(f"EPG refresh error: {e}")
         finally:
+            if raw_path:
+                try:
+                    os.remove(raw_path)
+                except OSError:
+                    pass
             async with self._lock:
                 self._refreshing = False
             self._refresh_done.set()
@@ -483,14 +518,26 @@ class EpgCache:
         await self._ensure_fresh(db_path, force=True)
         return sum(len(v) for v in self._prog_cache.values())
 
-    async def get_filtered(self, db_path: str) -> bytes:
+    async def get_filtered_path(self, db_path: str) -> str | None:
         await self._ensure_fresh(db_path)
-        return self._xml_filtered or b"<tv></tv>"
+        if self._filtered_path and os.path.isfile(self._filtered_path):
+            return self._filtered_path
+        return None
+
+    async def get_filtered(self, db_path: str) -> bytes:
+        path = await self.get_filtered_path(db_path)
+        if path:
+            try:
+                with open(path, "rb") as f:
+                    return f.read()
+            except OSError:
+                pass
+        return b"<tv></tv>"
 
     @staticmethod
-    def _parse_and_filter(raw: bytes, db_path: str) -> tuple[bytes | None, dict, int]:
-        """Потоковый парсинг XML: заполняет epg_channels DB, строит prog_cache и filtered XML."""
-        import io
+    def _parse_and_filter_file(raw_path: str, db_path: str, out_path: str) -> tuple[bool, dict, int]:
+        """Потоковый парсинг XML с диска: заполняет epg_channels DB, строит prog_cache и файл epg_filtered.xml."""
+        import gzip
         db = open_db(db_path)
         our_ids = {r[0] for r in db.execute(
             "SELECT DISTINCT epg_id FROM channels WHERE epg_id != '' AND enabled=1"
@@ -500,85 +547,94 @@ class EpgCache:
         prog_cutoff_start = now - 7200       # 2 часа назад
         prog_cutoff_end   = now + 48 * 3600  # 48 часов вперёд
 
-        ch_rows:   list[tuple] = []
+        ch_rows:    list[tuple] = []
         prog_cache: dict[str, list[tuple[float, float, str]]] = {}
-        filtered_parts = ['<?xml version="1.0" encoding="utf-8"?>\n<tv>']
+        tmp_out = out_path + ".tmp"
+        ch_count = 0
+        raw_size = 0
 
         try:
-            context = ElementTree.iterparse(io.BytesIO(raw), events=("start", "end"))
-            _, root = next(context)
-            if root.tag != "tv":
-                raise ValueError("XMLTV root must be <tv>")
-            cur_ch   = None
-            cur_prog = None
-            in_prog_title = False
-            prog_title_buf = []
-            ch_count = 0
+            raw_size = os.path.getsize(raw_path)
+            with open(raw_path, "rb") as probe:
+                magic = probe.read(2)
+            opener = gzip.open if magic == b"\x1f\x8b" else open
 
-            for event, elem in context:
-                tag = elem.tag
+            with opener(raw_path, "rb") as stream, open(tmp_out, "wb") as out_f:
+                out_f.write(b'<?xml version="1.0" encoding="utf-8"?>\n<tv>\n')
+                context = ElementTree.iterparse(stream, events=("start", "end"))
+                root = None
+                cur_ch   = None
+                cur_prog = None
+                in_prog_title = False
+                prog_title_buf = []
 
-                if event == "start":
-                    if tag == "channel":
-                        cur_ch = {"id": elem.get("id", ""), "dn": "", "ico": ""}
-                    elif tag == "programme" and cur_prog is None:
-                        cur_prog = {"ch": elem.get("channel",""), "start": elem.get("start",""), "stop": elem.get("stop","")}
-                        in_prog_title = False
-                        prog_title_buf = []
-                    elif tag == "title" and cur_prog is not None:
-                        in_prog_title = True
-                        prog_title_buf = []
-                    elif tag == "display-name" and cur_ch is not None:
-                        pass
-                    elif tag == "icon" and cur_ch is not None:
-                        cur_ch["ico"] = elem.get("src", "")
+                for event, elem in context:
+                    tag = elem.tag
+                    if event == "start":
+                        if root is None:
+                            root = elem
+                            if root.tag != "tv":
+                                raise ValueError("XMLTV root must be <tv>")
+                        elif tag == "channel":
+                            cur_ch = {"id": elem.get("id", ""), "dn": "", "ico": ""}
+                        elif tag == "programme" and cur_prog is None:
+                            cur_prog = {"ch": elem.get("channel",""), "start": elem.get("start",""), "stop": elem.get("stop","")}
+                            in_prog_title = False
+                            prog_title_buf = []
+                        elif tag == "title" and cur_prog is not None:
+                            in_prog_title = True
+                            prog_title_buf = []
+                        elif tag == "display-name" and cur_ch is not None:
+                            pass
+                        elif tag == "icon" and cur_ch is not None:
+                            cur_ch["ico"] = elem.get("src", "")
 
-                elif event == "end":
-                    if tag == "display-name" and cur_ch is not None and not cur_ch["dn"]:
-                        cur_ch["dn"] = (elem.text or "").strip()
-                    elif tag == "title" and in_prog_title:
-                        prog_title_buf.append(elem.text or "")
-                        in_prog_title = False
-                    elif tag == "channel" and cur_ch is not None:
-                        eid = cur_ch["id"]
-                        dn  = cur_ch["dn"]
-                        ico = cur_ch["ico"]
-                        if eid and dn:
-                            ch_rows.append((eid, dn, normalize_name(dn), ico))
-                            ch_count += 1
-                        if eid in our_ids and dn:
-                            filtered_parts.append(ElementTree.tostring(elem, encoding="unicode"))
-                        cur_ch = None
-                        elem.clear()
-                    elif tag == "programme" and cur_prog is not None:
-                        ch_id = cur_prog["ch"]
-                        if ch_id in our_ids:
-                            filtered_parts.append(ElementTree.tostring(elem, encoding="unicode"))
-                            try:
-                                ts = _parse_xmltv_dt(cur_prog["start"])
-                                te = _parse_xmltv_dt(cur_prog["stop"])
-                                if te > prog_cutoff_start and ts < prog_cutoff_end:
-                                    title = "".join(prog_title_buf).strip()
-                                    prog_cache.setdefault(ch_id, []).append((ts, te, title))
-                            except Exception:
-                                pass
-                        cur_prog = None
-                        elem.clear()
+                    elif event == "end":
+                        if tag == "display-name" and cur_ch is not None and not cur_ch["dn"]:
+                            cur_ch["dn"] = (elem.text or "").strip()
+                        elif tag == "title" and in_prog_title:
+                            prog_title_buf.append(elem.text or "")
+                            in_prog_title = False
+                        elif tag == "channel" and cur_ch is not None:
+                            eid = cur_ch["id"]
+                            dn  = cur_ch["dn"]
+                            ico = cur_ch["ico"]
+                            if eid and dn:
+                                ch_rows.append((eid, dn, normalize_name(dn), ico))
+                                ch_count += 1
+                            if eid in our_ids and dn:
+                                out_f.write(ElementTree.tostring(elem, encoding="utf-8") + b"\n")
+                            cur_ch = None
+                            elem.clear()
+                            if root is not None:
+                                root.clear()
+                        elif tag == "programme" and cur_prog is not None:
+                            ch_id = cur_prog["ch"]
+                            if ch_id in our_ids:
+                                out_f.write(ElementTree.tostring(elem, encoding="utf-8") + b"\n")
+                                try:
+                                    ts = _parse_xmltv_dt(cur_prog["start"])
+                                    te = _parse_xmltv_dt(cur_prog["stop"])
+                                    if te > prog_cutoff_start and ts < prog_cutoff_end:
+                                        title = "".join(prog_title_buf).strip()
+                                        prog_cache.setdefault(ch_id, []).append((ts, te, title))
+                                except Exception:
+                                    pass
+                            cur_prog = None
+                            elem.clear()
+                            if root is not None:
+                                root.clear()
 
-        except Exception as e:
-            log.warning(f"EPG iterparse error: {e}")
-            db.close()
-            return None, {}, 0
+                out_f.write(b"</tv>\n")
 
-        # Пустой разбор не стирает уже скачанную программу: обрыв или битый XML иначе
-        # оставляли базу пустой до следующего успешного часа.
-        if not ch_rows:
-            log.warning("EPG: разбор без каналов, база программы не затронута")
-            db.close()
-            return None, {}, 0
-        filtered_parts.append("</tv>")
-        filtered = "".join(filtered_parts).encode("utf-8")
-        try:
+            if not ch_rows:
+                log.warning("EPG: разбор без каналов, база программы не затронута")
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
+                return False, {}, 0
+
             db.execute("DELETE FROM epg_channels")
             db.executemany(
                 "INSERT OR REPLACE INTO epg_channels (epg_id,display_name,display_norm,icon_url) VALUES (?,?,?,?)",
@@ -596,31 +652,59 @@ class EpgCache:
                      )"""
             )
             db.commit()
+            os.replace(tmp_out, out_path)
+            out_size = os.path.getsize(out_path)
+            log.info(f"EPG filtered: {out_size//1024} КБ (из {raw_size//1024} КБ raw)")
+            return True, prog_cache, ch_count
+
         except Exception as e:
-            log.warning(f"EPG db write error: {e}")
-            return None, {}, 0
+            log.warning(f"EPG parse/db error: {e}")
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
+            return False, {}, 0
         finally:
-            db.close()
+            try:
+                db.close()
+            except Exception:
+                pass
+            try:
+                os.remove(raw_path)
+            except OSError:
+                pass
+            ch_rows.clear()
+            _trim_process_memory()
 
-        log.info(f"EPG filtered: {len(filtered)//1024} КБ (из {len(raw)//1024} КБ raw)")
-        return filtered, prog_cache, ch_count
-
-    async def _fetch(self, db_path: str | None) -> bytes:
+    async def _fetch_to_file(self, db_path: str | None) -> str | None:
         epg_url = CONFIG.get("epg_url", "https://epg.team/1.1.xml")
         log.info(f"EPG: загружаем {epg_url}")
+        raw_path = os.path.join(self._epg_dir(db_path), "epg_raw.tmp")
+        total = 0
         try:
             tc = aiohttp.ClientTimeout(total=120)
             async with aiohttp.ClientSession(timeout=tc) as sess:
                 async with sess.get(epg_url) as r:
                     r.raise_for_status()
-                    raw = await r.read()
-            if raw[:2] == b'\x1f\x8b':
-                raw = gzip.decompress(raw)
-            log.info(f"EPG: получено {len(raw)//1024} КБ")
-            return raw
+                    with open(raw_path, "wb") as f:
+                        async for chunk in r.content.iter_chunked(65536):
+                            f.write(chunk)
+                            total += len(chunk)
+            if total <= 0:
+                try:
+                    os.remove(raw_path)
+                except OSError:
+                    pass
+                return None
+            log.info(f"EPG: получено {total//1024} КБ на диск")
+            return raw_path
         except Exception as e:
             log.warning(f"EPG fetch error: {e}")
             self.last_error = type(e).__name__
+            try:
+                os.remove(raw_path)
+            except OSError:
+                pass
             return None
 
     def get_current_program(self, epg_id: str) -> dict | None:
@@ -4366,9 +4450,11 @@ class App:
                 lines.append(f"{base}/test/{name}/{ch['id']}?src=2")
         return web.Response(text="\n".join(lines) + "\n", content_type="application/x-mpegurl")
 
-    async def h_epg(self, req: web.Request) -> web.Response:
-        xml = await _epg_cache.get_filtered(self._db)
-        return web.Response(body=xml, content_type="text/xml")
+    async def h_epg(self, req: web.Request) -> web.StreamResponse:
+        path = await _epg_cache.get_filtered_path(self._db)
+        if path:
+            return web.FileResponse(path, headers={"Content-Type": "text/xml; charset=utf-8"})
+        return web.Response(body=b"<tv></tv>", content_type="text/xml")
 
     # Тех-канал: null-TS + sync-all в фоне
     async def h_sync_all_stream(self, req: web.Request) -> web.StreamResponse:
@@ -4824,13 +4910,13 @@ def make_app(tsb: TsbDaemon) -> web.Application:
 
 
 async def _epg_keepalive(db_path: str | None = None):
-    """Раз в 10 минут проверяет возраст программы. Старше часа — качает заново.
+    """Раз в 10 минут проверяет возраст программы. Старше 12 часов — качает заново.
     После сбоя повтор через 5 минут, удачный кэш при этом не затирается."""
     await asyncio.sleep(90)
     while True:
         stamp = _epg_cache._fetched_at
         age = asyncio.get_event_loop().time() - stamp
-        if stamp == 0 or age >= 3600:
+        if stamp == 0 or age >= EPG_TTL_SECONDS:
             try:
                 await _epg_cache.refresh_epg_channels(db_path)
             except Exception:
